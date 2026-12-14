@@ -804,7 +804,7 @@
         <button id="btnCamera" class="cam-btn" type="button">📷 开启摄像头手势</button>
         <div id="hudMiniNote" class="hud-mini-note">手掌 🖐️ 星云 · 握拳 ✊ 聚树</div>
       </div>
-      <video id="camVideo" playsinline webkit-playsinline muted autoplay style="display:none;"></video>
+      <video id="camVideo" playsinline webkit-playsinline muted autoplay style="position:fixed; left:-9999px; top:0; width:16px; height:12px; opacity:0.001; pointer-events:none;"></video>
     </aside>
 
     <!-- Bottom Mode Dock -->
@@ -3249,7 +3249,7 @@
       });
 
       // ============================================================
-      // 10. Bottom-Left Gesture HUD: Wireframe Hologram + MediaPipe + Local CV Fallback
+      // 10. Bottom-Left Gesture HUD: Wireframe Hologram + Self-Hosted MediaPipe 21-Point AI
       // ============================================================
       const gestureHud = document.getElementById('gestureHud');
       const gestureCanvas = document.getElementById('gestureCanvas');
@@ -3265,20 +3265,26 @@
       let cameraActive = false;
       let cameraStream = null;
       let mpHandLandmarker = null;
-      let mpMode = 'hologram';
+      let mpState = 'idle'; // 'idle' | 'loading' | 'ready' | 'error'
       let lastVideoTime = -1;
+      let lastMpTs = 0;
+      let consecutiveMpErrors = 0;
 
+      // Cached latest detection so 60fps rendering never flickers between 30fps video frames
+      let cachedLandmarks = null;
+      let cachedGesture = null;
+      let lastHandSeenAt = 0;
+
+      // Gesture confirmation hysteresis & air-swipe state
       let candidateGesture = null;
       let candidateFrames = 0;
-      const FRAMES_TO_COMMIT = 5;
+      const FRAMES_TO_COMMIT = 4;
       let smoothHandX = 0.5;
       let smoothHandY = 0.5;
-
-      const cvWork = document.createElement('canvas');
-      cvWork.width = 96;
-      cvWork.height = 72;
-      const cvCtx = cvWork.getContext('2d', { willReadFrequently: true });
-      let prevGray = null;
+      let prevHandX = 0.5;
+      let prevHandY = 0.5;
+      let hasPrevHand = false;
+      let lastFocusSwipeAt = 0;
 
       btnToggleHud.addEventListener('click', () => {
         hudCollapsed = !hudCollapsed;
@@ -3338,9 +3344,18 @@
 
       const holoPts = getPoseLandmarks('TREE').map((p) => [p[0], p[1]]);
 
+      function syncGestureCanvasSize() {
+        const tw = Math.max(180, Math.round((gestureCanvas.clientWidth || 180) * 2));
+        const th = Math.max(120, Math.round((gestureCanvas.clientHeight || 118) * 2));
+        if (gestureCanvas.width !== tw || gestureCanvas.height !== th) {
+          gestureCanvas.width = tw;
+          gestureCanvas.height = th;
+        }
+        return [tw, th];
+      }
+
       function drawHologramPreview(dt) {
-        const cw = gestureCanvas.width = gestureCanvas.clientWidth * 2 || 360;
-        const ch = gestureCanvas.height = gestureCanvas.clientHeight * 2 || 230;
+        const [cw, ch] = syncGestureCanvasSize();
         gctx.clearRect(0, 0, cw, ch);
 
         gctx.strokeStyle = 'rgba(248, 223, 160, 0.08)';
@@ -3394,41 +3409,121 @@
         }
       }
 
-      function dist2D(a, b) {
-        return Math.hypot(a.x - b.x, a.y - b.y);
+      function dist3(a, b) {
+        return Math.hypot(a.x - b.x, a.y - b.y, (a.z || 0) - (b.z || 0));
       }
 
-      function classifyMediaPipeLandmarks(lm) {
-        const wrist = lm[0];
-        const palmSize = Math.max(0.03, dist2D(wrist, lm[9]));
-        const indexExt = dist2D(wrist, lm[8]) / palmSize > 1.45;
-        const middleExt = dist2D(wrist, lm[12]) / palmSize > 1.45;
-        const ringExt = dist2D(wrist, lm[16]) / palmSize > 1.38;
-        const pinkyExt = dist2D(wrist, lm[20]) / palmSize > 1.32;
-        const thumbExt = dist2D(lm[4], lm[17]) / palmSize > 1.08;
-        const extCount = (indexExt ? 1 : 0) + (middleExt ? 1 : 0) + (ringExt ? 1 : 0) + (pinkyExt ? 1 : 0) + (thumbExt ? 1 : 0);
+      function fingerJointCos(mcp, pip, tip) {
+        const v1x = pip.x - mcp.x, v1y = pip.y - mcp.y, v1z = (pip.z || 0) - (mcp.z || 0);
+        const v2x = tip.x - pip.x, v2y = tip.y - pip.y, v2z = (tip.z || 0) - (pip.z || 0);
+        const l1 = Math.hypot(v1x, v1y, v1z) || 1e-5;
+        const l2 = Math.hypot(v2x, v2y, v2z) || 1e-5;
+        return (v1x * v2x + v1y * v2y + v1z * v2z) / (l1 * l2);
+      }
 
-        const avgSpread = (
-          dist2D(wrist, lm[8]) + dist2D(wrist, lm[12]) + dist2D(wrist, lm[16]) + dist2D(wrist, lm[20])
-        ) / (4 * palmSize);
+      function isFingerExtended3D(pts, mcpIdx, pipIdx, tipIdx) {
+        const wrist = pts[0];
+        const mcp = pts[mcpIdx];
+        const pip = pts[pipIdx];
+        const tip = pts[tipIdx];
+        const tipToWrist = dist3(wrist, tip);
+        const pipToWrist = dist3(wrist, pip);
+        const cosAngle = fingerJointCos(mcp, pip, tip);
+        return tipToWrist > pipToWrist * 1.12 && cosAngle > 0.32;
+      }
 
-        const pinchRatio = dist2D(lm[4], lm[8]) / palmSize;
-        const middleRatio = dist2D(wrist, lm[12]) / palmSize;
-        const vGap = dist2D(lm[8], lm[12]) / palmSize;
+      function isFingerCurled3D(pts, mcpIdx, pipIdx, tipIdx) {
+        const wrist = pts[0];
+        const mcp = pts[mcpIdx];
+        const pip = pts[pipIdx];
+        const tip = pts[tipIdx];
+        const tipToWrist = dist3(wrist, tip);
+        const pipToWrist = dist3(wrist, pip);
+        const cosAngle = fingerJointCos(mcp, pip, tip);
+        return tipToWrist < pipToWrist * 1.08 || cosAngle < 0.12;
+      }
 
-        if (pinchRatio < 0.34 && middleRatio > 1.22) return 'FOCUS';
-        if (extCount <= 1 && avgSpread < 1.18) return 'TREE';
-        if (indexExt && middleExt && !ringExt && !pinkyExt && vGap > 0.28) return 'CAROUSEL';
-        if (extCount >= 4 && avgSpread > 1.50) return 'NEBULA';
+      // Uses true 3D worldLandmarks (in meters, 100% aspect-ratio & tilt invariant) with aspect-corrected 2D fallback
+      function classifyMediaPipeResult(res) {
+        let pts = (res.worldLandmarks && res.worldLandmarks[0]) ? res.worldLandmarks[0] : null;
+        if (!pts) {
+          const aspect = (camVideo.videoWidth || 4) / Math.max(1, camVideo.videoHeight || 3);
+          pts = res.landmarks[0].map((p) => ({ x: p.x * aspect, y: p.y, z: p.z || 0 }));
+        }
+
+        const wrist = pts[0];
+        const palmSize = Math.max(0.025, dist3(wrist, pts[9]));
+
+        const idxExt = isFingerExtended3D(pts, 5, 6, 8);
+        const midExt = isFingerExtended3D(pts, 9, 10, 12);
+        const rngExt = isFingerExtended3D(pts, 13, 14, 16);
+        const pnkExt = isFingerExtended3D(pts, 17, 18, 20);
+
+        const idxCurl = isFingerCurled3D(pts, 5, 6, 8);
+        const midCurl = isFingerCurled3D(pts, 9, 10, 12);
+        const rngCurl = isFingerCurled3D(pts, 13, 14, 16);
+        const pnkCurl = isFingerCurled3D(pts, 17, 18, 20);
+
+        const ext4 = (idxExt ? 1 : 0) + (midExt ? 1 : 0) + (rngExt ? 1 : 0) + (pnkExt ? 1 : 0);
+        const curl4 = (idxCurl ? 1 : 0) + (midCurl ? 1 : 0) + (rngCurl ? 1 : 0) + (pnkCurl ? 1 : 0);
+
+        const pinchRatio = dist3(pts[4], pts[8]) / palmSize;
+
+        // 1. Closed Fist (✊ TREE): all four fingers clearly folded (checked before pinch so thumb resting on index never misfires!)
+        if (ext4 === 0 && curl4 >= 3) {
+          return 'TREE';
+        }
+        // 2. Pinch (🤏 FOCUS): thumb & index tips pinched together while other fingers stay open
+        if (pinchRatio < 0.46 && (midExt || rngExt || pnkExt)) {
+          return 'FOCUS';
+        }
+        // 3. Peace / Victory (✌️ CAROUSEL): index & middle extended, ring & pinky folded
+        if (idxExt && midExt && !rngExt && !pnkExt && (rngCurl || pnkCurl)) {
+          return 'CAROUSEL';
+        }
+        // 4. Open Palm (🖐️ NEBULA): all four fingers clearly open
+        if (ext4 === 4) {
+          return 'NEBULA';
+        }
         return null;
       }
 
       function commitGestureSample(detected, handX, handY) {
-        smoothHandX += (handX - smoothHandX) * 0.18;
-        smoothHandY += (handY - smoothHandY) * 0.18;
-        targetYaw += (0.5 - smoothHandX) * 0.095;
-        targetPitch = Math.max(-0.50, Math.min(0.65, (smoothHandY - 0.5) * 1.1));
-        spawnScreenTrailSpark(smoothHandX * viewW, smoothHandY * viewH);
+        if (!hasPrevHand) {
+          smoothHandX = handX;
+          smoothHandY = handY;
+          prevHandX = handX;
+          prevHandY = handY;
+          hasPrevHand = true;
+        } else {
+          smoothHandX += (handX - smoothHandX) * 0.34;
+          smoothHandY += (handY - smoothHandY) * 0.34;
+          const dx = smoothHandX - prevHandX;
+          const dy = smoothHandY - prevHandY;
+          prevHandX = smoothHandX;
+          prevHandY = smoothHandY;
+
+          if (appMode === 'FOCUS') {
+            // Air-swipe left/right while holding card to browse next/previous memory
+            const now = performance.now();
+            if (Math.abs(dx) > 0.055 && now - lastFocusSwipeAt > 520) {
+              lastFocusSwipeAt = now;
+              openFocusCard(dx < 0 ? focusedCardIdx + 1 : focusedCardIdx - 1);
+            }
+          } else {
+            // Smooth relative hand-drag orbit (holding hand steady keeps tree poised!)
+            if (Math.abs(dx) > 0.0022) {
+              targetYaw += dx * 5.4;
+              yawVel = dx * 8.5;
+            }
+            if (Math.abs(dy) > 0.0022) {
+              targetPitch = Math.max(-0.52, Math.min(0.65, targetPitch + dy * 2.2));
+            }
+            if (Math.hypot(dx, dy) > 0.004) {
+              spawnScreenTrailSpark(smoothHandX * viewW, smoothHandY * viewH);
+            }
+          }
+        }
 
         if (!detected) {
           candidateFrames = Math.max(0, candidateFrames - 1);
@@ -3443,149 +3538,182 @@
         }
       }
 
-      function processLocalCV(cw, ch) {
-        cvCtx.save();
-        cvCtx.translate(96, 0);
-        cvCtx.scale(-1, 1);
-        cvCtx.drawImage(camVideo, 0, 0, 96, 72);
-        cvCtx.restore();
-
-        const img = cvCtx.getImageData(0, 0, 96, 72).data;
-        const currGray = new Uint8Array(96 * 72);
-        let sumX = 0, sumY = 0, count = 0;
-        let minX = 96, maxX = 0, minY = 72, maxY = 0;
-
-        for (let y = 2; y < 70; y++) {
-          for (let x = 2; x < 94; x++) {
-            const p = (y * 96 + x) * 4;
-            const r = img[p], g = img[p + 1], b = img[p + 2];
-            const luma = (r * 77 + g * 150 + b * 29) >> 8;
-            currGray[y * 96 + x] = luma;
-
-            const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
-            const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
-            const isSkin = r > 60 && g > 35 && b > 20 && cb >= 77 && cb <= 128 && cr >= 133 && cr <= 176;
-            const motion = prevGray ? Math.abs(luma - prevGray[y * 96 + x]) > 14 : false;
-
-            if (isSkin && (motion || !prevGray || luma > 70)) {
-              sumX += x; sumY += y; count++;
-              if (x < minX) minX = x; if (x > maxX) maxX = x;
-              if (y < minY) minY = y; if (y > maxY) maxY = y;
-            }
-          }
-        }
-        prevGray = currGray;
-
-        if (count > 55) {
-          const cx = sumX / count, cy = sumY / count;
-          const bw = Math.max(8, maxX - minX + 1), bh = Math.max(8, maxY - minY + 1);
-          const fillRatio = count / (bw * bh);
-          const areaRatio = count / (96 * 72);
-
-          gctx.strokeStyle = 'rgba(248, 223, 160, 0.85)';
-          gctx.lineWidth = 2;
-          gctx.strokeRect((minX / 96) * cw, (minY / 72) * ch, (bw / 96) * cw, (bh / 72) * ch);
-          gctx.fillStyle = '#fff5d4';
-          gctx.beginPath(); gctx.arc((cx / 96) * cw, (cy / 72) * ch, 5, 0, Math.PI * 2); gctx.fill();
-
-          let detected = null;
-          if (areaRatio > 0.25 && fillRatio < 0.55) detected = 'NEBULA';
-          else if (fillRatio > 0.63 && bw / bh > 0.72 && bw / bh < 1.35) detected = 'TREE';
-          else if (cy < 28 && areaRatio < 0.22) detected = 'FOCUS';
-
-          commitGestureSample(detected, cx / 96, cy / 72);
-          hudHintOverlay.textContent = detected ? `识别到 ${MODE_META[detected].label}` : '挥手控视角 · 握拳/张掌切形态';
+      // Compute aspect-ratio-preserving cover crop so vertical mobile video never stretches
+      function getCoverRect(vw, vh, cw, ch) {
+        const videoAspect = vw / Math.max(1, vh);
+        const canvasAspect = cw / Math.max(1, ch);
+        let drawW = cw, drawH = ch, offX = 0, offY = 0;
+        if (videoAspect > canvasAspect) {
+          drawH = ch;
+          drawW = ch * videoAspect;
+          offX = (cw - drawW) * 0.5;
         } else {
-          hudHintOverlay.textContent = '请将手置于镜头前';
+          drawW = cw;
+          drawH = cw / videoAspect;
+          offY = (ch - drawH) * 0.5;
+        }
+        return { drawW, drawH, offX, offY };
+      }
+
+      function drawSkeletonOverlay(lm, detected, cw, ch, cover) {
+        const mapX = (nx) => cover.offX + (1 - nx) * cover.drawW;
+        const mapY = (ny) => cover.offY + ny * cover.drawH;
+
+        gctx.strokeStyle = 'rgba(248, 223, 160, 0.94)';
+        gctx.lineWidth = 2.6;
+        gctx.lineCap = 'round';
+        for (const [a, b] of HAND_CONNECTIONS) {
+          gctx.beginPath();
+          gctx.moveTo(mapX(lm[a].x), mapY(lm[a].y));
+          gctx.lineTo(mapX(lm[b].x), mapY(lm[b].y));
+          gctx.stroke();
+        }
+        for (let i = 0; i < lm.length; i++) {
+          const isKey = i === 4 || i === 8 || i === 12 || i === 16 || i === 20;
+          gctx.fillStyle = (i === 4 || i === 8) ? '#ffffff' : (isKey ? '#fff0ba' : '#e5b754');
+          gctx.beginPath();
+          gctx.arc(mapX(lm[i].x), mapY(lm[i].y), isKey ? 4.4 : 2.8, 0, Math.PI * 2);
+          gctx.fill();
+        }
+
+        // Pinch ring visual feedback
+        if (detected === 'FOCUS') {
+          const px = mapX((lm[4].x + lm[8].x) * 0.5);
+          const py = mapY((lm[4].y + lm[8].y) * 0.5);
+          gctx.strokeStyle = '#fff5cc';
+          gctx.lineWidth = 2.8;
+          gctx.beginPath(); gctx.arc(px, py, 14, 0, Math.PI * 2); gctx.stroke();
+        }
+
+        // Confirmation progress bar at top of preview when transitioning gestures
+        if (candidateGesture && candidateGesture !== appMode && candidateFrames > 0) {
+          const pct = Math.min(1, candidateFrames / FRAMES_TO_COMMIT);
+          gctx.fillStyle = 'rgba(248, 223, 160, 0.95)';
+          gctx.fillRect(0, 0, cw * pct, 5);
         }
       }
 
       function updateGestureHud(dt) {
         if (hudCollapsed) return;
-        if (!cameraActive || camVideo.readyState < 2) {
+        if (!cameraActive || camVideo.readyState < 2 || camVideo.videoWidth === 0) {
           drawHologramPreview(dt);
           return;
         }
-        const cw = gestureCanvas.width = gestureCanvas.clientWidth * 2 || 360;
-        const ch = gestureCanvas.height = gestureCanvas.clientHeight * 2 || 230;
+
+        const [cw, ch] = syncGestureCanvasSize();
+        const cover = getCoverRect(camVideo.videoWidth, camVideo.videoHeight, cw, ch);
+
+        // Draw unstretched mirrored camera frame
         gctx.save();
         gctx.translate(cw, 0);
         gctx.scale(-1, 1);
-        gctx.drawImage(camVideo, 0, 0, cw, ch);
+        gctx.drawImage(camVideo, cw - (cover.offX + cover.drawW), cover.offY, cover.drawW, cover.drawH);
         gctx.restore();
-        gctx.fillStyle = 'rgba(6, 10, 18, 0.22)';
+
+        gctx.fillStyle = 'rgba(6, 10, 18, 0.2)';
         gctx.fillRect(0, 0, cw, ch);
 
-        if (mpMode === 'mediapipe' && mpHandLandmarker) {
+        const now = performance.now();
+        if (mpState === 'ready' && mpHandLandmarker) {
           if (camVideo.currentTime !== lastVideoTime) {
             lastVideoTime = camVideo.currentTime;
             try {
-              const res = mpHandLandmarker.detectForVideo(camVideo, performance.now());
+              const ts = Math.max(lastMpTs + 1, Math.round(now));
+              lastMpTs = ts;
+              const res = mpHandLandmarker.detectForVideo(camVideo, ts);
+              consecutiveMpErrors = 0;
+
               if (res && res.landmarks && res.landmarks.length > 0) {
-                const lm = res.landmarks[0];
-                gctx.strokeStyle = 'rgba(248, 223, 160, 0.92)';
-                gctx.lineWidth = 2.4;
-                for (const [a, b] of HAND_CONNECTIONS) {
-                  gctx.beginPath();
-                  gctx.moveTo((1 - lm[a].x) * cw, lm[a].y * ch);
-                  gctx.lineTo((1 - lm[b].x) * cw, lm[b].y * ch);
-                  gctx.stroke();
-                }
-                for (let i = 0; i < lm.length; i++) {
-                  gctx.fillStyle = (i === 4 || i === 8) ? '#fff6d6' : '#f8dfa0';
-                  gctx.beginPath();
-                  gctx.arc((1 - lm[i].x) * cw, lm[i].y * ch, (i === 4 || i === 8) ? 4.5 : 3, 0, Math.PI * 2);
-                  gctx.fill();
-                }
-                const detected = classifyMediaPipeLandmarks(lm);
-                if (detected === 'FOCUS') {
-                  const px = (1 - (lm[4].x + lm[8].x) * 0.5) * cw;
-                  const py = ((lm[4].y + lm[8].y) * 0.5) * ch;
-                  gctx.strokeStyle = '#fff5cc';
-                  gctx.lineWidth = 2.5;
-                  gctx.beginPath(); gctx.arc(px, py, 14, 0, Math.PI * 2); gctx.stroke();
-                }
-                commitGestureSample(detected, 1 - lm[9].x, lm[9].y);
-                hudHintOverlay.textContent = detected
-                  ? `识别 ${MODE_META[detected].label} (${Math.min(FRAMES_TO_COMMIT, candidateFrames || FRAMES_TO_COMMIT)}/${FRAMES_TO_COMMIT})`
-                  : '21点追踪中 · 握拳/张掌/捏合/比耶';
+                cachedLandmarks = res.landmarks[0];
+                cachedGesture = classifyMediaPipeResult(res);
+                lastHandSeenAt = now;
+                commitGestureSample(cachedGesture, 1 - cachedLandmarks[9].x, cachedLandmarks[9].y);
+                hudHintOverlay.textContent = cachedGesture
+                  ? `${MODE_META[cachedGesture].label}${cachedGesture !== appMode ? ` (${Math.min(FRAMES_TO_COMMIT, candidateFrames)}/${FRAMES_TO_COMMIT})` : ' · 已锁定'}`
+                  : '手掌移动控旋转 · 握拳/张掌/捏合/比耶';
               } else {
-                hudHintOverlay.textContent = '请抬手进入镜头区域';
+                if (now - lastHandSeenAt > 260) {
+                  cachedLandmarks = null;
+                  cachedGesture = null;
+                  hasPrevHand = false;
+                  candidateFrames = 0;
+                  hudHintOverlay.textContent = '请抬起一只手置于镜头前';
+                }
               }
-            } catch (_) { mpMode = 'localcv'; }
+            } catch (_) {
+              consecutiveMpErrors++;
+              if (consecutiveMpErrors > 20) {
+                mpState = 'error';
+                hudHintOverlay.textContent = '手势推理中断，请点击重启摄像头';
+              }
+            }
           }
-        } else {
-          processLocalCV(cw, ch);
+
+          // Render cached skeleton on EVERY 60fps frame (zero 30Hz flicker!)
+          if (cachedLandmarks && now - lastHandSeenAt <= 260) {
+            drawSkeletonOverlay(cachedLandmarks, cachedGesture, cw, ch, cover);
+          }
+        } else if (mpState === 'loading') {
+          hudHintOverlay.textContent = '⏳ 正在加载 AI 手势模型…';
+        } else if (mpState === 'error') {
+          hudHintOverlay.textContent = 'AI 模型加载失败，请检查网络或刷新重试';
         }
       }
 
-      async function loadMediaPipeWithTimeout() {
-        const urls = [
-          'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/+esm',
-          'https://esm.sh/@mediapipe/tasks-vision@0.10.18'
+      async function loadMediaPipeHandLandmarker() {
+        const base = document.baseURI;
+        const localMjs = new URL('mediapipe/vision_bundle.mjs', base).href;
+        const localWasm = new URL('mediapipe/wasm', base).href;
+        const localModel = new URL('mediapipe/hand_landmarker.task', base).href;
+
+        const sources = [
+          {
+            label: '本地模型',
+            mjs: localMjs,
+            wasm: localWasm,
+            model: localModel,
+            timeoutMs: 25000
+          },
+          {
+            label: 'jsDelivr CDN',
+            mjs: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/vision_bundle.mjs',
+            wasm: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm',
+            model: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
+            timeoutMs: 15000
+          }
         ];
-        for (const url of urls) {
+
+        for (const src of sources) {
           try {
             const mod = await Promise.race([
-              import(url),
-              new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 7000))
+              import(src.mjs),
+              new Promise((_, rej) => setTimeout(() => rej(new Error('mjs timeout')), src.timeoutMs))
             ]);
-            const vision = await mod.FilesetResolver.forVisionTasks(
-              'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm'
-            );
+            const vision = await Promise.race([
+              mod.FilesetResolver.forVisionTasks(src.wasm),
+              new Promise((_, rej) => setTimeout(() => rej(new Error('wasm timeout')), src.timeoutMs))
+            ]);
             for (const delegate of ['GPU', 'CPU']) {
               try {
-                return await mod.HandLandmarker.createFromOptions(vision, {
-                  baseOptions: {
-                    modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
-                    delegate
-                  },
-                  runningMode: 'VIDEO',
-                  numHands: 1
-                });
-              } catch (_) {}
+                const hand = await Promise.race([
+                  mod.HandLandmarker.createFromOptions(vision, {
+                    baseOptions: { modelAssetPath: src.model, delegate },
+                    runningMode: 'VIDEO',
+                    numHands: 1,
+                    minHandDetectionConfidence: 0.45,
+                    minHandPresenceConfidence: 0.45,
+                    minTrackingConfidence: 0.45
+                  }),
+                  new Promise((_, rej) => setTimeout(() => rej(new Error('model timeout')), src.timeoutMs))
+                ]);
+                return { hand, delegate, label: src.label };
+              } catch (e) {
+                console.warn('HandLandmarker delegate failed:', src.label, delegate, e);
+              }
             }
-          } catch (_) {}
+          } catch (e) {
+            console.warn('MediaPipe source failed:', src.label, e);
+          }
         }
         return null;
       }
@@ -3595,11 +3723,16 @@
           cameraActive = false;
           if (cameraStream) { cameraStream.getTracks().forEach((t) => t.stop()); cameraStream = null; }
           camVideo.srcObject = null;
+          cachedLandmarks = null;
+          cachedGesture = null;
+          hasPrevHand = false;
+          candidateFrames = 0;
+          lastVideoTime = -1;
           camDot.classList.remove('live');
           btnCamera.classList.remove('is-on');
           btnCamera.textContent = '📷 开启摄像头手势';
           hudHintOverlay.textContent = '手势全息示意';
-          mpMode = 'hologram';
+          hudMiniNote.textContent = '手掌 🖐️ 星云 · 握拳 ✊ 聚树';
           return;
         }
 
@@ -3612,32 +3745,39 @@
         btnCamera.textContent = '⏳ 正在启动摄像头…';
         try {
           cameraStream = await navigator.mediaDevices.getUserMedia({
-            video: { facingMode: 'user', width: { ideal: 320 }, height: { ideal: 240 } },
+            video: { facingMode: 'user', width: { ideal: 480 }, height: { ideal: 360 } },
             audio: false
           });
           camVideo.srcObject = cameraStream;
           await camVideo.play();
           cameraActive = true;
+          hasPrevHand = false;
+          lastVideoTime = -1;
+          consecutiveMpErrors = 0;
           camDot.classList.add('live');
           btnCamera.classList.add('is-on');
           btnCamera.textContent = '⏹ 关闭手势识别';
-          hudMiniNote.textContent = 'AI 模型加载中，先启用本地视觉…';
-          mpMode = 'localcv';
 
           if (!mpHandLandmarker) {
-            const hand = await loadMediaPipeWithTimeout();
-            if (hand && cameraActive) {
-              mpHandLandmarker = hand;
-              mpMode = 'mediapipe';
-              hudMiniNote.textContent = 'MediaPipe 21点手势追踪已就绪';
-              showToast('AI 手势识别已就绪 🖐️');
+            mpState = 'loading';
+            hudMiniNote.textContent = '首次加载 AI 21点手势模型…';
+            hudHintOverlay.textContent = '⏳ 正在加载 AI 手势模型…';
+            const loaded = await loadMediaPipeHandLandmarker();
+            if (loaded && cameraActive) {
+              mpHandLandmarker = loaded.hand;
+              mpState = 'ready';
+              hudMiniNote.textContent = `AI 21点手势就绪 (${loaded.delegate})`;
+              hudHintOverlay.textContent = '请抬手进入镜头 · 握拳/张掌/捏合/比耶';
+              showToast('AI 21点手势识别已就绪 🖐️');
             } else if (cameraActive) {
-              hudMiniNote.textContent = '本地视觉手势已启用';
-              showToast('已启用本地视觉手势追踪');
+              mpState = 'error';
+              hudMiniNote.textContent = '模型加载失败，可触控操作';
+              hudHintOverlay.textContent = 'AI 模型加载失败，请刷新重试';
+              showToast('手势模型加载失败，请检查网络');
             }
           } else {
-            mpMode = 'mediapipe';
-            hudMiniNote.textContent = 'MediaPipe 21点手势追踪已就绪';
+            mpState = 'ready';
+            hudMiniNote.textContent = 'AI 21点手势追踪已就绪';
           }
         } catch (_) {
           cameraActive = false;
